@@ -10,6 +10,44 @@
 
 /* TODO(Robert): make naming consistent */
 
+typedef struct aggregator {
+  ARR_DECL(Type *, types);
+  ARR_DECL(size_t, indices);
+  ARR_DECL(int, elided);
+  ARR_DECL(ptrdiff_t, offsets);
+  ARR_DECL(InitVal, init_vals);
+  size_t init_bytes;
+  Symbol *base_sym;
+} Aggregator;
+
+Aggregator *aggregator;
+
+void tchk_decl_setup(void) {
+  aggregator = malloc(sizeof(*aggregator));
+  ARR_INIT(aggregator->types, 8);
+  ARR_INIT(aggregator->indices, 8);
+  ARR_INIT(aggregator->elided, 8);
+  ARR_INIT(aggregator->offsets, 8);
+  ARR_INIT(aggregator->init_vals, 8);
+  aggregator->init_bytes = 0;
+  aggregator->base_sym = NULL;
+}
+
+void tchk_decl_cleanup(void) {
+  ARR_DESTROY(aggregator->types);
+  ARR_DESTROY(aggregator->indices);
+  ARR_DESTROY(aggregator->elided);
+  ARR_DESTROY(aggregator->offsets);
+  ARR_DESTROY(aggregator->init_vals);
+  free(aggregator);
+}
+
+const InitVal *get_init_vals(void) { return aggregator->init_vals; }
+
+size_t get_init_count(void) { return ARR_LEN(aggregator->init_vals); }
+
+Symbol *get_init_symbol(void) { return aggregator->base_sym; }
+
 ASTree *validate_tag_spec(ASTree *decl_specs, ASTree *tag_spec) {
   Type *merged_type = type_merge(tag_spec->type, decl_specs->type);
 
@@ -75,13 +113,12 @@ static int set_symbol_qualifiers(const char *ident, Symbol *symbol) {
   int tok_storage = type_retrieve_storage_specifier(symbol->type);
 
   if (kind == SCOPE_MEMBER) {
-    if (tok_storage != TOK_NONE) {
-      return -1;
-    } else {
-      symbol->linkage = LINK_MEMBER;
-      symbol->storage = STORE_MEMBER;
-      return 0;
-    }
+    /* TODO(Robert): separate storage class and linkage for type names? */
+    assert(IS_TYPE_NAME(ident));
+    assert(!type_is_bit_field(symbol->type));
+    symbol->linkage = LINK_NONE;
+    symbol->storage = STORE_AUTO;
+    return 0;
   } else if (kind == SCOPE_FILE) {
     switch (tok_storage) {
       case TOK_AUTO:
@@ -201,6 +238,7 @@ static int linkage_valid(const Symbol *existing, Linkage linkage) {
  */
 static Symbol *validate_declaration(ASTree *declaration, ASTree *declarator) {
   PFDBG1('t', "Making object entry for value %s", declarator->lexinfo);
+  assert(!location_is_empty(&declaration->loc));
   if (location_is_empty(&declaration->loc)) declaration->loc = declarator->loc;
 
   ASTree *decl_specs = astree_get(declaration, 0);
@@ -224,9 +262,7 @@ static Symbol *validate_declaration(ASTree *declaration, ASTree *declarator) {
 
   const char *identifier = declarator->lexinfo;
   Symbol *exists = NULL;
-  int is_redeclaration = scope_get_kind(state_peek_scope(state)) == SCOPE_MEMBER
-                             ? state_get_member(state, identifier, &exists)
-                             : state_get_symbol(state, identifier, &exists);
+  int is_redeclaration = state_get_symbol(state, identifier, &exists);
   Symbol *symbol = symbol_init(&declarator->loc);
   symbol->type = declarator->type;
 
@@ -243,25 +279,9 @@ static Symbol *validate_declaration(ASTree *declaration, ASTree *declarator) {
     declarator->type = type_copy(TYPE_INT);
     return NULL;
   } else if (!is_redeclaration) {
-    /* TODO(Robert): check for incomplete member types */
-    if (symbol->linkage != LINK_MEMBER) {
-      state_insert_symbol(state, identifier, symbol);
-    } else if (type_is_incomplete(symbol->type)) {
-      (void)semerr_incomplete_type(declarator, symbol->type);
-      symbol_destroy(symbol);
-      declarator->type = type_copy(TYPE_INT);
-      return NULL;
-    } else if (type_is_function(symbol->type)) {
-      (void)semerr_fn_member(declaration);
-      symbol_destroy(symbol);
-      declarator->type = type_copy(TYPE_INT);
-      return NULL;
-    } else {
-      state_insert_member(state, identifier, symbol);
-    }
-
     /* reassign type information in case it was replaced */
     if (symbol->info == SYM_INHERITOR) declarator->type = symbol->type;
+    state_insert_symbol(state, identifier, symbol);
     return symbol;
   } else if (!linkage_valid(exists, symbol->linkage)) {
     (void)semerr_incompatible_linkage(declarator, exists, symbol);
@@ -648,8 +668,72 @@ ASTree *define_enumerator(ASTree *enum_spec, ASTree *enum_id,
 }
 
 ASTree *declare_member(ASTree *struct_decl, ASTree *declarator) {
-  (void)validate_declaration(struct_decl, declarator);
-  return astree_adopt(struct_decl, 1, declarator);
+  /* TODO(Robert): unnamed members are not allowed in C90? i think? but they
+   * are in later standards; also would like to keep their syntax trees around
+   * for diagnostic purposes
+   */
+  /* TODO(Robert): some of this functionality is duplicated in
+   * `validate_declaration`, but the two functions are difficult to combine
+   * while maintaining correct/ reasonable behavior.
+   */
+  assert(!location_is_empty(&struct_decl->loc));
+
+  ASTree *decl_specs = astree_get(struct_decl, 0);
+  if (declarator->type == NULL) {
+    declarator->type = type_copy(decl_specs->type);
+  } else if (!type_is_bit_field(declarator->type)) {
+    (void)type_append(declarator->type, type_copy(decl_specs->type));
+  }
+
+  /* TODO(Robert): find a way to store symbol information for invalid nodes or
+   * to detect semantic errors in the middle of a parser action, otherwise we
+   * get use-after-free bugs. until then, bad types become an int and we're
+   * going to leak memory
+   */
+  if (type_validate(declarator->type)) {
+    (void)semerr_invalid_type(declarator);
+    type_destroy(declarator->type);
+    declarator->type = type_copy(TYPE_INT);
+    return NULL;
+  }
+
+  const char *identifier = declarator->lexinfo;
+  Symbol *exists = NULL;
+  int is_redeclaration = state_get_member(state, identifier, &exists);
+  Symbol *symbol = symbol_init(&declarator->loc);
+  symbol->type = declarator->type;
+  symbol->linkage = LINK_MEMBER;
+  symbol->storage = STORE_MEMBER;
+
+  if (is_redeclaration) {
+    (void)semerr_redefine_symbol(declarator, exists);
+    symbol_destroy(symbol);
+    declarator->type = type_copy(TYPE_INT);
+  } else if (type_retrieve_storage_specifier(declarator->type) != TOK_NONE) {
+    (void)semerr_invalid_linkage(declarator, symbol);
+    symbol_destroy(symbol);
+    declarator->type = type_copy(TYPE_INT);
+  } else if (type_is_incomplete(symbol->type)) {
+    (void)semerr_incomplete_type(declarator, symbol->type);
+    symbol_destroy(symbol);
+    declarator->type = type_copy(TYPE_INT);
+  } else if (type_is_function(symbol->type)) {
+    (void)semerr_fn_member(struct_decl);
+    symbol_destroy(symbol);
+    declarator->type = type_copy(TYPE_INT);
+  } else {
+    state_insert_member(state, identifier, symbol);
+  }
+
+  /* TODO(Robert): preserve zero-width and unnamed bit fields for diagnostic
+   * purposes. for the time being, this makes handling bit fields simpler
+   */
+  if (IS_TYPE_NAME(declarator->lexinfo)) {
+    astree_destroy(declarator);
+    return struct_decl;
+  } else {
+    return astree_adopt(struct_decl, 1, declarator);
+  }
 }
 
 ASTree *declare_bit_field(ASTree *struct_decl, ASTree *declarator,
@@ -674,35 +758,10 @@ ASTree *declare_bit_field(ASTree *struct_decl, ASTree *declarator,
     (void)semerr_invalid_bit_field_width(declarator, bits_expr);
   } else {
     declarator->type = type_init_bit_field(decl_specs->type, bits);
-    (void)validate_declaration(struct_decl, declarator);
+    return declare_member(struct_decl, astree_adopt(declarator, 1, bits_expr));
   }
 
   return astree_adopt(struct_decl, 1, astree_adopt(declarator, 1, bits_expr));
-}
-
-/* insert symbol into table in case it appears in its own initializer */
-ASTree *prepare_init(ASTree *declaration, ASTree *declarator) {
-  Symbol *symbol = validate_declaration(declaration, declarator);
-
-  if (symbol == NULL) {
-    return astree_adopt(declaration, 1, declarator);
-  } else if (symbol->info == SYM_DEFINED) {
-    (void)semerr_redefine_symbol(declarator, symbol);
-    return astree_adopt(declaration, 1, declarator);
-  } else if (symbol->storage == STORE_EXT) {
-    (void)semerr_define_extern(declarator);
-    return astree_adopt(declaration, 1, declarator);
-  } else if (type_is_incomplete(symbol->type) &&
-             !type_is_deduced_array(symbol->type)) {
-    (void)semerr_not_assignable(declarator, symbol->type);
-    return astree_adopt(declaration, 1, declarator);
-  } else {
-    assert(symbol->type == declarator->type);
-    assert(symbol->info == SYM_NONE);
-    symbol->info = SYM_DEFINED;
-    /* assign stack space or generate directives */
-    return translate_prepare_init(declaration, declarator);
-  }
 }
 
 ASTree *declare_symbol(ASTree *declaration, ASTree *declarator) {
@@ -729,4 +788,404 @@ ASTree *declare_symbol(ASTree *declaration, ASTree *declarator) {
 
 ASTree *validate_topdecl(ASTree *unit, ASTree *topdecl) {
   return translate_topdecl(unit, topdecl);
+}
+
+/* insert symbol into table in case it appears in its own initializer */
+ASTree *prepare_init(ASTree *declaration, ASTree *declarator) {
+  Symbol *symbol = validate_declaration(declaration, declarator);
+
+  if (symbol == NULL) {
+    return astree_adopt(declaration, 1, declarator);
+  } else {
+    assert(symbol->type == declarator->type);
+    assert(symbol->info == SYM_NONE);
+    aggregator->base_sym = symbol;
+    aggregator->init_bytes = 0;
+    /* assign stack space or generate directives */
+    return translate_prepare_init(declaration, declarator);
+  }
+}
+
+ASTree *begin_init_list(ASTree *left_brace) {
+  if (type_is_scalar(aggregator->base_sym->type)) {
+    /* brace enclosed initializer for scalar; do nothing */
+    return left_brace;
+  }
+
+  Type *type;
+  ptrdiff_t offset;
+  if (ARR_EMPTY(aggregator->types)) {
+    type = aggregator->base_sym->type;
+    aggregator->init_bytes = offset = 0;
+  } else if (type_is_array(ARR_PEEK(aggregator->types))) {
+    type = type_strip_declarator(ARR_PEEK(aggregator->types));
+    offset = ARR_PEEK(aggregator->indices) * type_get_width(type);
+  } else if (type_is_record(ARR_PEEK(aggregator->types))) {
+    Symbol *member = type_get_member_index(ARR_PEEK(aggregator->types),
+                                           ARR_PEEK(aggregator->indices));
+    assert(member != NULL);
+    type = member->type;
+    offset = member->disp;
+  }
+
+  ARR_PUSH(aggregator->types, type);
+  ARR_PUSH(aggregator->elided, 0);
+  ARR_PUSH(aggregator->indices, 0);
+  ARR_PUSH(aggregator->offsets, offset);
+  return left_brace;
+}
+
+static ptrdiff_t total_offset(void) {
+  size_t i;
+  ptrdiff_t offset;
+  for (offset = 0, i = 0; i < ARR_LEN(aggregator->offsets); ++i)
+    offset += ARR_GET(aggregator->offsets, i);
+  return offset;
+}
+
+static void zero_pad(size_t count) {
+  assert(count > 0);
+  aggregator->init_bytes += count;
+  InitVal padding = {{IK_ZERO}};
+  padding.zero.count = count;
+  ARR_PUSH(aggregator->init_vals, padding);
+}
+
+ASTree *finalize_init_list(ASTree *init_list) {
+  if (ARR_EMPTY(aggregator->types)) {
+    /* excess braces or excess initializers; do nothing */
+    return init_list;
+  }
+
+  /* remove brace-initialized types whose braces were elided */
+  while (ARR_PEEK(aggregator->elided)) {
+    ARR_POP(aggregator->types);
+    ARR_POP(aggregator->elided);
+    ARR_POP(aggregator->indices);
+    ARR_POP(aggregator->offsets);
+  }
+
+  /* zero fill any uninitialized members */
+  Type *type = ARR_PEEK(aggregator->types);
+  size_t expected_bytes = type_get_width(type) + total_offset();
+  assert(aggregator->init_bytes <= expected_bytes);
+  if (aggregator->init_bytes < expected_bytes)
+    zero_pad(expected_bytes - aggregator->init_bytes);
+
+  ARR_POP(aggregator->types);
+  ARR_POP(aggregator->elided);
+  ARR_POP(aggregator->indices);
+  ARR_POP(aggregator->offsets);
+
+  return init_list;
+}
+
+static void handle_bit_field(const ASTree *initializer,
+                             const Type *current_type) {
+  ptrdiff_t byte_offset = total_offset();
+
+  if ((size_t)byte_offset >= aggregator->init_bytes ||
+      ARR_PEEK(aggregator->init_vals).any.kind != IK_FIELD) {
+    /* create new entry */
+    if ((size_t)byte_offset > aggregator->init_bytes)
+      zero_pad(byte_offset - aggregator->init_bytes);
+
+    assert(bf_get_offset(current_type) ==
+           BYTES_BITS(byte_offset - aggregator->init_bytes));
+
+    InitVal init = {{IK_FIELD}};
+    init.field.bits_used = 0;
+    init.field.val = 0;
+    init.field.bits_skipped = bf_get_offset(current_type);
+    ARR_PUSH(aggregator->init_vals, init);
+  }
+
+  unsigned long val = initializer->constant.integral.unsigned_value;
+  val <<= bf_get_offset(current_type);
+  val &= bf_get_mask(current_type);
+  ARR_PEEK(aggregator->init_vals).field.bits_used +=
+      type_get_bits(current_type);
+  assert(ARR_PEEK(aggregator->init_vals).field.bits_used +
+             ARR_PEEK(aggregator->init_vals).field.bits_skipped <=
+         type_get_width(current_type) * X64_CHAR_BIT);
+  assert(!(ARR_PEEK(aggregator->init_vals).field.val & val));
+  ARR_PEEK(aggregator->init_vals).field.val |= val;
+  aggregator->init_bytes =
+      byte_offset +
+      BITS_BYTES(ARR_PEEK(aggregator->init_vals).field.bits_skipped +
+                 ARR_PEEK(aggregator->init_vals).field.bits_used);
+}
+
+static size_t get_max_init(const Type *type) {
+  if (type_is_scalar(type) || type_is_union(type)) {
+    return 1;
+  } else if (type_is_array(type)) {
+    return type_get_elem_count(type);
+  } else {
+    assert(type_is_struct(type));
+    return type_get_member_count(type);
+  }
+}
+
+static ASTree *init_scalar(ASTree *init_list, ASTree *initializer) {
+  initializer = TCHK_STD_CONV(initializer, 1);
+  Type *current_type = ARR_PEEK(aggregator->types);
+  if (!types_assignable(current_type, initializer->type,
+                        astree_is_const_zero(initializer))) {
+    (void)semerr_compat_init(initializer, current_type);
+    return astree_adopt(init_list, 1, initializer);
+  }
+
+  initializer = tchk_scal_conv(initializer, current_type);
+
+  if (initializer->cexpr_kind < CEXPR_INIT) {
+    /* aggregates and objects with static storage require constants */
+    /* we perform this check again because scalar conversions may
+     * result in a value that is not a constant expression
+     */
+    (void)semerr_expected_init(initializer);
+    return astree_adopt(init_list, 1, initializer);
+  }
+
+  ptrdiff_t offset = total_offset();
+  if (initializer->constant.label != NULL) {
+    assert(type_get_width(current_type) >= type_get_width(TYPE_POINTER));
+    if (aggregator->init_bytes < (size_t)offset)
+      zero_pad(offset - aggregator->init_bytes);
+    InitVal init_val = {{IK_ADDR}};
+    init_val.addr.label = initializer->constant.label;
+    init_val.addr.disp = initializer->constant.integral.signed_value;
+    ARR_PUSH(aggregator->init_vals, init_val);
+    aggregator->init_bytes += type_get_width(current_type);
+  } else if (!type_is_bit_field(current_type)) {
+    if (aggregator->init_bytes < (size_t)offset)
+      zero_pad(offset - aggregator->init_bytes);
+    size_t current_width = type_get_width(current_type);
+    InitVal init_val;
+    init_val.bits.kind = current_width;
+    init_val.bits.val = initializer->constant.integral.unsigned_value;
+    ARR_PUSH(aggregator->init_vals, init_val);
+    aggregator->init_bytes += current_width;
+  } else {
+    handle_bit_field(initializer, current_type);
+  }
+
+  while (++ARR_PEEK(aggregator->indices) >= get_max_init(current_type) &&
+         ARR_PEEK(aggregator->elided)) {
+    /* type fully initialized and braces elided; ascend */
+    ARR_POP(aggregator->types);
+    ARR_POP(aggregator->elided);
+    ARR_POP(aggregator->indices);
+    ARR_POP(aggregator->offsets);
+    current_type = ARR_PEEK(aggregator->types);
+  }
+
+  return astree_adopt(init_list, 1, initializer);
+}
+
+static ASTree *init_literal(ASTree *init_list, ASTree *literal) {
+  /* size adjusted in tchk_expr */
+  size_t literal_size = type_get_width(literal->type);
+  Type *current_type = ARR_PEEK(aggregator->types);
+  size_t current_width = type_get_width(current_type);
+
+  if (type_is_deduced_array(current_type))
+    type_set_elem_count(current_type, literal_size);
+
+  InitVal init_val;
+  init_val.lit.kind = IK_STR;
+  init_val.lit.val = literal->lexinfo;
+  init_val.lit.size_diff = current_width - literal_size;
+
+  ARR_PUSH(aggregator->init_vals, init_val);
+  aggregator->init_bytes += current_width;
+
+  while (++ARR_PEEK(aggregator->indices) >= get_max_init(current_type) &&
+         ARR_PEEK(aggregator->elided)) {
+    /* type fully initialized and braces elided; ascend */
+    ARR_POP(aggregator->types);
+    ARR_POP(aggregator->elided);
+    ARR_POP(aggregator->indices);
+    ARR_POP(aggregator->offsets);
+    current_type = ARR_PEEK(aggregator->types);
+  }
+
+  return astree_adopt(init_list, 1, literal);
+}
+
+static ASTree *init_aggregate(ASTree *init_list, ASTree *initializer) {
+  Type *current_type = ARR_PEEK(aggregator->types);
+  size_t current_index = ARR_PEEK(aggregator->indices);
+  Type *member_type;
+  ptrdiff_t member_offset;
+
+  if (type_is_record(current_type)) {
+    Symbol *member_symbol = type_get_member_index(current_type, current_index);
+    assert(member_symbol != NULL);
+    member_type = member_symbol->type;
+    member_offset = member_symbol->disp;
+  } else {
+    assert(type_is_array(current_type));
+    member_type = type_strip_declarator(current_type);
+    member_offset = type_get_width(member_type) * current_index;
+  }
+
+  /* it's simpler to treat every type as though it has elided braces */
+  ARR_PUSH(aggregator->types, member_type);
+  ARR_PUSH(aggregator->indices, 0);
+  ARR_PUSH(aggregator->elided, 1);
+  ARR_PUSH(aggregator->offsets, member_offset);
+  return validate_init_member(init_list, initializer);
+}
+
+/* NOTE: currently `type_is_aggregate` considers unions to be aggregates
+ * even though they are not categorized as such by the standard. this
+ * behavior may or may not be useful but should be changed at a later date
+ * to correspond with the standard.
+ */
+ASTree *validate_init_member(ASTree *init_list, ASTree *initializer) {
+  if (init_list->tok_kind != TOK_INIT_LIST) {
+    /* excess brace enclosed initializers for scalar; discard */
+    astree_destroy(initializer);
+    return init_list;
+  } else if (type_is_scalar(aggregator->base_sym->type)) {
+    /* brace enclosed scalar initializer; discard braces */
+    astree_destroy(init_list);
+    return initializer;
+  } else if (initializer->tok_kind == TOK_INIT_LIST) {
+    /* fully parsed init list */
+    return astree_adopt(init_list, 1, initializer);
+  } else if (ARR_EMPTY(aggregator->types)) {
+    /* type fully initialized; excess initializers; discard */
+    /* TODO(Robert): consider diagnostic/error when excess initializers are not
+     * constant expressions
+     */
+    astree_destroy(initializer);
+    return init_list;
+  } else if (initializer->cexpr_kind < CEXPR_INIT) {
+    /* brace-initialized types require constant expressions */
+    /* this check must be done again after scalar conversions are applied */
+    (void)semerr_expected_init(initializer);
+    return astree_adopt(init_list, 1, initializer);
+  }
+
+  assert(!ARR_EMPTY(aggregator->types));
+  assert(!ARR_EMPTY(aggregator->indices));
+  assert(!ARR_EMPTY(aggregator->elided));
+  assert(!ARR_EMPTY(aggregator->offsets));
+  Type *current_type = ARR_PEEK(aggregator->types);
+
+  if (ARR_PEEK(aggregator->indices) >= get_max_init(current_type)) {
+    /* excess initializers; do nothing */
+    /* when braces are elided, types on the stack should be popped automatically
+     * so if the entry at the top had elided braces its a bug
+     */
+    assert(!ARR_PEEK(aggregator->elided));
+    return astree_adopt(init_list, 1, initializer);
+  }
+
+  if (type_is_char_array(current_type) &&
+      initializer->tok_kind == TOK_STRINGCON) {
+    return init_literal(init_list, initializer);
+  } else if (type_is_aggregate(current_type)) {
+    return init_aggregate(init_list, initializer);
+  } else {
+    assert(type_is_scalar(current_type));
+    return init_scalar(init_list, initializer);
+  }
+}
+
+ASTree *define_symbol(ASTree *decl_list, ASTree *equal_sign,
+                      ASTree *initializer) {
+  ASTree *declarator = astree_disown(decl_list);
+  assert(declarator->tok_kind == TOK_IDENT);
+  Symbol *symbol;
+#ifndef NDEBUG
+  /* check that symbol is identical */
+  do {
+    symbol = NULL;
+    (void)state_get_symbol(state, declarator->lexinfo, &symbol);
+    assert(symbol != NULL);
+    assert(symbol->type == declarator->type);
+    assert(symbol->linkage != LINK_MEMBER);
+    assert(symbol == aggregator->base_sym);
+  } while (0);
+#else
+  symbol = aggregator->base_sym;
+#endif
+
+  equal_sign->type = symbol->type;
+
+  if (symbol->info == SYM_DEFINED) {
+    (void)semerr_redefine_symbol(declarator, symbol);
+    return astree_adopt(decl_list, 1,
+                        astree_adopt(equal_sign, 2, declarator, initializer));
+  } else if (symbol->storage == STORE_EXT || symbol->info == SYM_INHERITOR) {
+    /* TODO(Robert): explicit error for attempting to define block extern */
+    (void)semerr_define_extern(declarator);
+    return astree_adopt(decl_list, 1,
+                        astree_adopt(equal_sign, 2, declarator, initializer));
+  }
+
+  if (type_is_incomplete(symbol->type)) {
+    if (!type_is_array(symbol->type)) {
+      /* attempt to initialize incomplete type */
+      (void)semerr_not_assignable(declarator, symbol->type);
+      return astree_adopt(decl_list, 1,
+                          astree_adopt(equal_sign, 2, declarator, initializer));
+    } else if (initializer->tok_kind == TOK_INIT_LIST) {
+      /* complete array type using initializer size */
+      size_t elem_width = type_get_elem_width(symbol->type);
+      assert(aggregator->init_bytes % elem_width == 0);
+      type_set_elem_count(symbol->type, aggregator->init_bytes / elem_width);
+    } else if (initializer->tok_kind == TOK_STRINGCON &&
+               type_is_char_array(symbol->type)) {
+      /* complete array type using string constant size */
+      /* subtract 2 for quotes, add 1 for nul terminator */
+      type_set_elem_count(symbol->type, strlen(initializer->lexinfo) - 2 + 1);
+    } else {
+      /* attempt to initialize array with expression */
+      (void)semerr_incompatible_types(declarator, symbol->type,
+                                      initializer->type);
+      return astree_adopt(decl_list, 1,
+                          astree_adopt(equal_sign, 2, declarator, initializer));
+    }
+  }
+
+  symbol->info = SYM_DEFINED;
+
+  /* brace-enclosed initializers should already be fully type checked */
+  if (initializer->tok_kind == TOK_INIT_LIST) {
+    return translate_init_list(decl_list, declarator, equal_sign, initializer);
+  }
+
+  /* TODO(Robert): is this okay? do we need to call `types_assignable`? */
+  if (initializer->tok_kind == TOK_STRINGCON &&
+      type_is_char_array(declarator->type)) {
+    return translate_init_literal(decl_list, declarator, equal_sign,
+                                  initializer);
+  }
+
+  /* convert literal to char pointer if not initializing a char array */
+  initializer = tchk_ptr_conv(initializer, 1);
+
+  if (!types_assignable(declarator->type, initializer->type,
+                        astree_is_const_zero(initializer))) {
+    (void)semerr_incompatible_types(equal_sign, declarator->type,
+                                    initializer->type);
+    return astree_adopt(decl_list, 1,
+                        astree_adopt(equal_sign, 2, declarator, initializer));
+  }
+
+  initializer = tchk_scal_conv(tchk_rval_conv(initializer), declarator->type);
+
+  if (symbol->storage == STORE_STAT && initializer->cexpr_kind < CEXPR_INIT) {
+    (void)semerr_expected_init(initializer);
+    return astree_adopt(decl_list, 1,
+                        astree_adopt(equal_sign, 2, declarator, initializer));
+  } else {
+    if (symbol->storage != STORE_STAT && initializer->cexpr_kind != CEXPR_FALSE)
+      initializer = tchk_cexpr_conv(initializer);
+    return translate_init_expr(decl_list, declarator, equal_sign, initializer);
+  }
 }

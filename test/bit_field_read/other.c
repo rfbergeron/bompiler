@@ -1,10 +1,14 @@
 #include "defs.h"
 
+struct agh a = { "a", 31};
+
+struct bgh b = { "fuck", 31, 5};
+
 struct foo f = {
   2, 216, 9, -4, 65535, 0, 69
 };
 
-struct bar b = {
+struct bar r = {
   69, 63, 1024, 55555
 };
 

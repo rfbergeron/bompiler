@@ -148,6 +148,10 @@ ASTree *astree_adopt(ASTree *parent, const size_t count, ...) {
     if (parent->spill_eightbytes < child->spill_eightbytes)
       parent->spill_eightbytes = child->spill_eightbytes;
     exit_purgatory(child);
+
+    /* silly handling for brace-enclosed non-constant scalar initializers */
+    if (parent->tok_kind == TOK_INIT_LIST && child->cexpr_kind == CEXPR_FALSE)
+      parent->cexpr_kind = CEXPR_FALSE;
   }
   va_end(args);
   return parent;

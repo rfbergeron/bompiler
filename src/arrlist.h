@@ -63,6 +63,7 @@
 #define ARR_CAP(name) (name##_cap)
 #define ARR_LEN(name) (name##_len)
 #define ARR_EMPTY(name) ((name##_len) == 0)
+#define ARR_CLEAR(name) ((name##_len) = 0)
 #define ARR_DESTROY(name) \
   do {                    \
     free(name);           \

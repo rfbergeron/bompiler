@@ -15,6 +15,7 @@
 #include "state.h"
 #include "strset.h"
 #include "symtable.h"
+#include "tchk_decl.h"
 
 /* TODO(Robert): make sure that function calls emit correct code when calling
  * a function that has not been prototyped
@@ -35,6 +36,12 @@
 #define MAX_INSTR_DEBUG_LENGTH 4096
 #define MAX_OPERAND_DEBUG_LENGTH 1024
 #define DEFAULT_MAP_SIZE 100
+
+/* subtract 2 for quotes and add 1 for nul terminator */
+/* TODO(Robert): define this is some common file; it is useful */
+#define SIZEOF_LITERAL(literal) (strlen(literal) - 2 + 1)
+/* TODO(Robert): define this is some common file; it is useful */
+#define MIN(x, y) ((x) <= (y) ? (x) : (y))
 
 static const char LOCAL_FMT[] = ".L%lu$%s";
 static const char STATIC_FMT[] = "%s.%lu";
@@ -280,46 +287,43 @@ static void bulk_mtor(const size_t *dest_regs, size_t src_memreg,
   }
 }
 
-static void bulk_mtom(size_t dest_reg, size_t src_reg, const Type *type,
+static void bulk_mtom(size_t dest_memreg, ptrdiff_t dest_disp,
+                      size_t src_memreg, size_t bytes, size_t stride,
                       Instruction *where) {
-  size_t alignment = type_get_alignment(type);
-  size_t width = type_get_width(type);
-  size_t mov_count = width / alignment;
+  size_t count = bytes / stride;
   size_t i;
-  for (i = 0; i < mov_count; ++i) {
-    Instruction *mov_instr = instr_init(OP_MOV);
-    set_op_reg(&mov_instr->dest, alignment, next_vreg());
-    set_op_ind(&mov_instr->src, i * alignment, src_reg);
-    Instruction *mov_instr_2 = instr_init(OP_MOV);
-    mov_instr_2->src = mov_instr->dest;
-    set_op_ind(&mov_instr_2->dest, i * alignment, dest_reg);
+  for (i = 0; i < count; ++i) {
+    Instruction *load_instr = instr_init(OP_MOV);
+    set_op_reg(&load_instr->dest, stride, next_vreg());
+    set_op_ind(&load_instr->src, i * stride, src_memreg);
+    Instruction *store_instr = instr_init(OP_MOV);
+    store_instr->src = load_instr->dest;
+    set_op_ind(&store_instr->dest, dest_disp + i * stride, dest_memreg);
     if (i == 0) {
-      if (src_reg >= REAL_REG_COUNT)
-        mov_instr->persist_flags |= PERSIST_SRC_SET;
-      if (dest_reg >= REAL_REG_COUNT)
-        mov_instr_2->persist_flags |= PERSIST_DEST_SET;
+      if (src_memreg >= REAL_REG_COUNT)
+        load_instr->persist_flags |= PERSIST_SRC_SET;
+      if (dest_memreg >= REAL_REG_COUNT)
+        store_instr->persist_flags |= PERSIST_DEST_SET;
     }
-    (void)instr_append(where, 2, mov_instr, mov_instr_2);
+    (void)instr_append(where, 2, load_instr, store_instr);
   }
 }
 
-void bulk_mzero(size_t dest_memreg, ptrdiff_t dest_disp, size_t skip_bytes,
-                const Type *type, Instruction *where) {
-  size_t alignment = type_get_alignment(type);
-  size_t width = type_get_width(type);
-  size_t i = skip_bytes;
+void bulk_mzero(size_t dest_memreg, ptrdiff_t dest_disp, size_t bytes,
+                size_t stride, Instruction *where) {
   Instruction *zero_instr = instr_init(OP_MOV);
   set_op_imm(&zero_instr->src, 0, IMM_UNSIGNED);
-  set_op_reg(&zero_instr->dest, alignment, next_vreg());
+  set_op_reg(&zero_instr->dest, stride, next_vreg());
   (void)instr_append(where, 1, zero_instr);
 
-  while (i < width) {
+  size_t i = 0;
+  while (i < bytes) {
     ptrdiff_t chunk_disp = i + dest_disp;
-    if ((i + dest_disp) % alignment != 0) {
+    if ((i + dest_disp) % stride != 0) {
       Instruction *mov_instr = instr_init(OP_MOV);
       set_op_reg(&mov_instr->src, REG_BYTE, zero_instr->dest.reg.num);
       set_op_ind(&mov_instr->dest, chunk_disp, dest_memreg);
-      if (i == skip_bytes && dest_memreg >= REAL_REG_COUNT)
+      if (i == 0 && dest_memreg >= REAL_REG_COUNT)
         mov_instr->persist_flags |= PERSIST_DEST_SET;
       (void)instr_append(where, 1, mov_instr);
       ++i;
@@ -327,10 +331,10 @@ void bulk_mzero(size_t dest_memreg, ptrdiff_t dest_disp, size_t skip_bytes,
       Instruction *mov_instr = instr_init(OP_MOV);
       mov_instr->src = zero_instr->dest;
       set_op_ind(&mov_instr->dest, chunk_disp, dest_memreg);
-      if (i == skip_bytes && dest_memreg >= REAL_REG_COUNT)
+      if (i == 0 && dest_memreg >= REAL_REG_COUNT)
         mov_instr->persist_flags |= PERSIST_DEST_SET;
       (void)instr_append(where, 1, mov_instr);
-      i += alignment;
+      i += stride;
     }
   }
 }
@@ -484,12 +488,19 @@ static const char *process_literal(const char *literal) {
   return ret;
 }
 
-const char *asmgen_literal_label(const char *literal) {
-  /* TODO(Robert): bad time complexity */
+/* TODO(Robert): bad time complexity */
+const char *get_literal_label(const char *literal) {
   size_t i;
   for (i = 0; i < ARR_LEN(literal_tokens); ++i)
     if (strcmp(ARR_GET(literal_tokens, i), literal) == 0)
       return ARR_GET(literal_labels, i);
+
+  return NULL;
+}
+
+const char *asmgen_literal_label(const char *literal) {
+  const char *existing_label = get_literal_label(literal);
+  if (existing_label) return existing_label;
 
   Instruction *section_instr = instr_init(OP_SECTION);
   set_op_dir(&section_instr->dest, ".rodata");
@@ -585,7 +596,7 @@ ASTree *translate_empty_expr(ASTree *empty_expr) {
   return empty_expr;
 }
 
-ASTree *translate_cexpr_conv(ASTree *cexpr_conv, ASTree *expr) {
+static Instruction *load_cexpr(ASTree *expr) {
   assert(expr->cexpr_kind != CEXPR_FALSE);
   assert(instr_empty(expr->instructions) || expr->tok_kind == TOK_SIZEOF);
   Instruction *load_instr;
@@ -610,7 +621,11 @@ ASTree *translate_cexpr_conv(ASTree *cexpr_conv, ASTree *expr) {
     load_instr->persist_flags |= PERSIST_DEST_CLEAR;
   }
 
-  (void)instr_append(cexpr_conv->instructions, 1, load_instr);
+  return load_instr;
+}
+
+ASTree *translate_cexpr_conv(ASTree *cexpr_conv, ASTree *expr) {
+  (void)instr_append(cexpr_conv->instructions, 1, load_cexpr(expr));
   return astree_adopt(cexpr_conv, 1, expr);
 }
 
@@ -1555,8 +1570,9 @@ static void assign_aggregate(ASTree *assignment, ASTree *lvalue,
   (void)instr_append(assignment->instructions, 2, lvalue->instructions,
                      rvalue->instructions);
   /* `bulk_mtom` should make registers persist */
-  bulk_mtom(lvalue_instr->dest.reg.num, rvalue_instr->dest.reg.num,
-            assignment->type, assignment->instructions);
+  bulk_mtom(lvalue_instr->dest.reg.num, NO_DISP, rvalue_instr->dest.reg.num,
+            type_get_width(assignment->type),
+            type_get_alignment(assignment->type), assignment->instructions);
   Instruction *dummy_instr = instr_init(OP_MOV);
   dummy_instr->src = dummy_instr->dest = lvalue_instr->dest;
   dummy_instr->persist_flags |= PERSIST_DEST_CLEAR;
@@ -1678,7 +1694,8 @@ static void load_stack_arg(ASTree *call, ASTree *arg, size_t disp) {
   set_op_reg(&stack_loc_instr->dest, REG_QWORD, R10_VREG);
 
   (void)instr_append(call->instructions, 2, arg_loc_instr, stack_loc_instr);
-  bulk_mtom(R10_VREG, R11_VREG, arg->type, call->instructions);
+  bulk_mtom(R10_VREG, NO_DISP, R11_VREG, type_get_width(arg->type),
+            type_get_alignment(arg->type), call->instructions);
 }
 
 static size_t load_args(ASTree *call) {
@@ -2447,8 +2464,9 @@ static void return_aggregate(ASTree *ret, ASTree *expr) {
     (void)instr_append(ret->instructions, 2, expr->instructions,
                        hidden_mov_instr);
 
-    bulk_mtom(hidden_mov_instr->dest.reg.num, expr_instr->dest.reg.num,
-              expr->type, ret->instructions);
+    bulk_mtom(hidden_mov_instr->dest.reg.num, NO_DISP, expr_instr->dest.reg.num,
+              type_get_width(expr->type), type_get_alignment(expr->type),
+              ret->instructions);
 
     Instruction *mov_rax_instr = instr_init(OP_MOV);
     set_op_ind(&mov_rax_instr->src, HIDDEN_PARAM_DISP, RBP_VREG);
@@ -2570,127 +2588,186 @@ ASTree *translate_default(ASTree *default_, ASTree *stmt) {
   return astree_adopt(default_, 1, stmt);
 }
 
-void translate_static_scalar_init(const Type *type, ASTree *initializer) {
-  assert(instr_empty(initializer->instructions));
-  Opcode directive;
-  switch (type_get_width(type)) {
-    case X64_SIZEOF_LONG:
-      directive = OP_QUAD;
-      break;
-    case X64_SIZEOF_INT:
-      directive = OP_LONG;
-      break;
-    case X64_SIZEOF_SHRT:
-      directive = OP_VALUE;
-      break;
-    case X64_SIZEOF_CHAR:
-      directive = OP_BYTE;
-      break;
-    default:
+static void emit_init_val_auto(const InitVal *init_val, Instruction *where,
+                               ptrdiff_t *offset) {
+  assert(offset != NULL);
+  switch (init_val->any.kind) {
+    case IK_NONE:
+      (void)fprintf(stderr, "Malformed initializer\n");
       abort();
-  }
-
-  Instruction *instr = instr_init(directive);
-  if (initializer->constant.label != NULL) {
-    set_op_pic(&instr->dest, initializer->constant.integral.signed_value,
-               initializer->constant.label);
-  } else if (type_is_unsigned(type)) {
-    set_op_imm(&instr->dest, initializer->constant.integral.unsigned_value, 1);
-  } else {
-    set_op_imm(&instr->dest, initializer->constant.integral.signed_value, 0);
-  }
-
-  (void)instr_append(initializer->instructions, 1, instr);
-}
-
-void translate_auto_scalar_init(const Type *type, ptrdiff_t disp,
-                                ASTree *initializer) {
-  assert(instr_empty(initializer->instructions));
-  assert(initializer->cexpr_kind >= CEXPR_INIT);
-  Instruction *load_instr;
-  if (initializer->constant.label != NULL) {
-    load_instr = instr_init(OP_LEA);
-    set_op_pic(&load_instr->src, initializer->constant.integral.signed_value,
-               initializer->constant.label);
-  } else if (type_is_unsigned(type)) {
-    load_instr = instr_init(OP_MOV);
-    set_op_imm(&load_instr->src, initializer->constant.integral.unsigned_value,
-               0);
-  } else {
-    load_instr = instr_init(OP_MOV);
-    set_op_imm(&load_instr->src, initializer->constant.integral.signed_value,
-               1);
-  }
-
-  set_op_reg(&load_instr->dest, type_get_width(type), next_vreg());
-
-  Instruction *store_instr = instr_init(OP_MOV);
-  store_instr->src = load_instr->dest;
-  set_op_ind(&store_instr->dest, disp, RBP_VREG);
-
-  (void)instr_append(initializer->instructions, 2, load_instr, store_instr);
-}
-
-void translate_static_literal_init(const Type *arr_type, ASTree *literal) {
-  assert(instr_empty(literal->instructions));
-
-  /* TODO(Robert): use a map here. this is ugly. */
-  size_t i;
-  for (i = 0; i < ARR_LEN(literal_labels); ++i) {
-    if (ARR_GET(literal_labels, i) == literal->constant.label) {
-      const char *str = ARR_GET(literal_tokens, i);
-      size_t arr_width = type_get_width(arr_type);
-      size_t literal_length = type_get_width(literal->type);
-      assert(literal_length - 1 <= arr_width);
-
-      Instruction *ascii_instr = arr_width == literal_length
-                                     ? instr_init(OP_ASCIZ)
-                                     : instr_init(OP_ASCII);
-      set_op_dir(&ascii_instr->dest, str);
-
-      (void)instr_append(literal->instructions, 1, ascii_instr);
-
-      if (arr_width > literal_length)
-        /* add one for null terminator since we used `.ascii` above */
-        static_zero_pad(arr_width - literal_length + 1, literal->instructions);
-      return;
+    case IK_BITS8:
+      /* fallthrough */
+    case IK_BITS16:
+      /* fallthrough */
+    case IK_BITS32:
+      /* fallthrough */
+    case IK_BITS64: {
+      Instruction *load_instr = instr_init(OP_MOV);
+      set_op_reg(&load_instr->dest, (RegWidth)init_val->bits.kind, next_vreg());
+      set_op_imm(&load_instr->src, init_val->bits.val, IMM_SIGNED);
+      Instruction *store_instr = instr_init(OP_MOV);
+      set_op_ind(&store_instr->dest, *offset, RBP_VREG);
+      store_instr->src = store_instr->dest;
+      (void)instr_append(where, 2, load_instr, store_instr);
+      *offset += (size_t)init_val->bits.kind;
+      break;
     }
+    case IK_ADDR: {
+      Instruction *load_instr = instr_init(OP_MOV);
+      set_op_reg(&load_instr->dest, REG_QWORD, next_vreg());
+      set_op_pic(&load_instr->src, init_val->addr.disp, init_val->addr.label);
+      Instruction *store_instr = instr_init(OP_MOV);
+      set_op_ind(&store_instr->dest, *offset, RBP_VREG);
+      store_instr->src = store_instr->dest;
+      (void)instr_append(where, 2, load_instr, store_instr);
+      *offset += (size_t)X64_SIZEOF_LONG;
+      break;
+    }
+    case IK_STR: {
+      size_t lit_reg = next_vreg();
+      const char *lit_label = get_literal_label(init_val->lit.val);
+      Instruction *lea_instr = instr_init(OP_LEA);
+      set_op_reg(&lea_instr->dest, REG_QWORD, lit_reg);
+      set_op_pic(&lea_instr->src, NO_DISP, lit_label);
+      (void)instr_append(where, 1, lea_instr);
+      size_t lit_size = SIZEOF_LITERAL(init_val->lit.val);
+      long size_diff = init_val->lit.size_diff;
+      if (size_diff <= 0) {
+        size_t count = lit_size + size_diff;
+        bulk_mtom(RBP_VREG, *offset, lit_reg, count, X64_ALIGNOF_CHAR, where);
+        *offset += count;
+      } else {
+        bulk_mtom(RBP_VREG, *offset, lit_reg, lit_size, X64_ALIGNOF_CHAR,
+                  where);
+        *offset += lit_size;
+        bulk_mzero(RBP_VREG, *offset, size_diff, X64_ALIGNOF_CHAR, where);
+        *offset += size_diff;
+      }
+      break;
+    }
+    case IK_FIELD: {
+      /* TODO(Robert): finish implementing this */
+      size_t bytes_skipped = init_val->field.bits_skipped / X64_CHAR_BIT;
+      if (bytes_skipped > 0) {
+        /* zero-out skipped bytes (not necessary; paranoid) */
+        bulk_mzero(RBP_VREG, *offset, bytes_skipped, X64_ALIGNOF_CHAR, where);
+        *offset += bytes_skipped;
+      }
+
+      unsigned char skip_shift = init_val->field.bits_skipped % X64_CHAR_BIT;
+      unsigned long adj_val = init_val->field.val << skip_shift;
+      unsigned char bit_count, bit_total = init_val->field.bits_used;
+      for (bit_count = 0; bit_count < bit_total; bit_count += 8) {
+        Instruction *load_instr = instr_init(OP_MOV);
+        set_op_reg(&load_instr->dest, REG_BYTE, next_vreg());
+        set_op_imm(&load_instr->src, (adj_val >> bit_count) & X64_CHAR_MAX,
+                   IMM_UNSIGNED);
+        Instruction *store_instr = instr_init(OP_MOV);
+        set_op_ind(&store_instr->dest, *offset, RBP_VREG);
+        store_instr->src = load_instr->dest;
+        (void)instr_append(where, 2, load_instr, store_instr);
+        ++*offset;
+      }
+      break;
+    }
+    case IK_ZERO:
+      bulk_mzero(RBP_VREG, *offset, init_val->zero.count, X64_ALIGNOF_CHAR,
+                 where);
+      *offset += init_val->zero.count;
+      break;
   }
-  /* literal not found */
-  abort();
 }
 
-void translate_auto_literal_init(const Type *arr_type, ptrdiff_t arr_disp,
-                                 ASTree *literal) {
-  assert(instr_empty(literal->instructions));
+static void emit_bf_init_val(const InitVal *init_val, Instruction *where) {
+  /* emit bit fields byte-by-byte */
+  if (init_val->field.bits_skipped >= 8) {
+    Instruction *zero_instr = instr_init(OP_ZERO);
+    /* `BITS_BYTES won't work here; don't use it */
+    size_t bytes_skipped = init_val->field.bits_skipped / X64_CHAR_BIT;
+    set_op_imm(&zero_instr->dest, bytes_skipped, IMM_UNSIGNED);
+    (void)instr_append(where, 1, zero_instr);
+  }
 
-  Instruction *literal_lea_instr = instr_init(OP_LEA);
-  set_op_pic(&literal_lea_instr->src, literal->constant.integral.signed_value,
-             literal->constant.label);
-  set_op_reg(&literal_lea_instr->dest, REG_QWORD, next_vreg());
-  /* need to clear persistence because `bulk_mtom` always sets it */
-  literal_lea_instr->persist_flags |= PERSIST_DEST_CLEAR;
-
-  Instruction *arr_lea_instr = instr_init(OP_LEA);
-  set_op_ind(&arr_lea_instr->src, arr_disp, RBP_VREG);
-  set_op_reg(&arr_lea_instr->dest, REG_QWORD, next_vreg());
-  /* need to clear persistence because `bulk_mtom` always sets it */
-  arr_lea_instr->persist_flags |= PERSIST_DEST_CLEAR;
-
-  (void)instr_append(literal->instructions, 2, literal_lea_instr,
-                     arr_lea_instr);
-
-  size_t arr_width = type_get_width(arr_type);
-  size_t literal_width = type_get_width(literal->type);
-  bulk_mtom(arr_lea_instr->dest.reg.num, literal_lea_instr->dest.reg.num,
-            (arr_width > literal_width) ? literal->type : arr_type,
-            literal->instructions);
-  if (arr_width > literal_width)
-    bulk_mzero(arr_lea_instr->dest.reg.num, NO_DISP, literal_width, arr_type,
-               literal->instructions);
+  /* output value byte by byte; account for offset */
+  unsigned long val = init_val->field.val
+                      << (init_val->field.bits_skipped % X64_CHAR_BIT);
+  unsigned char cur_bits;
+  for (cur_bits = 0; cur_bits < init_val->field.bits_used; cur_bits += 8) {
+    Instruction *byte_instr = instr_init(OP_BYTE);
+    set_op_imm(&byte_instr->dest, (val >> cur_bits) & X64_CHAR_MAX,
+               IMM_UNSIGNED);
+    (void)instr_append(where, 1, byte_instr);
+  }
+  /* no filler afterward; that should be separate entries for that */
 }
 
-static void translate_static_decl(ASTree *declarator, Symbol *symbol) {
+static void emit_lit_init_val(const InitVal *init_val, Instruction *where) {
+  if (init_val->lit.size_diff < -1) {
+    size_t trunc_lit_len = strlen(init_val->lit.val) + init_val->lit.size_diff;
+    char *trunc_lit = malloc(trunc_lit_len);
+    memcpy(trunc_lit, init_val->lit.val, trunc_lit_len);
+    trunc_lit[trunc_lit_len - 2] = '\"';
+    Instruction *lit_instr = instr_init(OP_ASCII);
+    set_op_dir(&lit_instr->dest, string_set_intern(trunc_lit));
+    (void)instr_append(where, 1, lit_instr);
+    free(trunc_lit);
+  } else if (init_val->lit.size_diff >= 1) {
+    Instruction *asciz_instr = instr_init(OP_ASCIZ);
+    set_op_dir(&asciz_instr->dest, init_val->lit.val);
+    Instruction *zero_instr = instr_init(OP_ZERO);
+    set_op_imm(&zero_instr->dest, init_val->lit.size_diff, IMM_UNSIGNED);
+    (void)instr_append(where, 2, asciz_instr, zero_instr);
+  } else {
+    Instruction *lit_instr =
+        instr_init(init_val->lit.size_diff == 0 ? OP_ASCIZ : OP_ASCII);
+    set_op_dir(&lit_instr->dest, init_val->lit.val);
+    (void)instr_append(where, 1, lit_instr);
+  }
+}
+
+static void emit_init_val_static(const InitVal *init_val, Instruction *where) {
+  Instruction *init_instr;
+  switch (init_val->any.kind) {
+    case IK_NONE:
+      (void)fprintf(stderr, "Malformed initializer\n");
+      abort();
+    case IK_ADDR:
+      init_instr = instr_init(OP_QUAD);
+      set_op_pic(&init_instr->dest, init_val->addr.disp, init_val->addr.label);
+      break;
+    case IK_BITS8:
+      init_instr = instr_init(OP_BYTE);
+      set_op_imm(&init_instr->dest, init_val->bits.val, IMM_SIGNED);
+      break;
+    case IK_BITS16:
+      init_instr = instr_init(OP_VALUE);
+      set_op_imm(&init_instr->dest, init_val->bits.val, IMM_SIGNED);
+      break;
+    case IK_BITS32:
+      init_instr = instr_init(OP_LONG);
+      set_op_imm(&init_instr->dest, init_val->bits.val, IMM_SIGNED);
+      break;
+    case IK_BITS64:
+      init_instr = instr_init(OP_QUAD);
+      set_op_imm(&init_instr->dest, init_val->bits.val, IMM_SIGNED);
+      break;
+    case IK_ZERO:
+      init_instr = instr_init(OP_ZERO);
+      set_op_imm(&init_instr->dest, init_val->zero.count, IMM_UNSIGNED);
+      break;
+    case IK_FIELD:
+      emit_bf_init_val(init_val, where);
+      return;
+    case IK_STR:
+      emit_lit_init_val(init_val, where);
+      return;
+  }
+
+  (void)instr_append(where, 1, init_instr);
+  return;
+}
+
+static void declare_static(ASTree *declarator, Symbol *symbol) {
   assert(symbol->storage == STORE_STAT);
   assert(symbol->info != SYM_HIDDEN && symbol->info != SYM_INHERITOR);
   if (symbol->instructions != NULL) return;
@@ -2760,59 +2837,153 @@ ASTree *translate_prepare_init(ASTree *declaration, ASTree *declarator) {
     /* assign static id if this symbol has not appeared previously */
     if (symbol->linkage == LINK_NONE && symbol->instructions == NULL)
       symbol->static_id = next_static_id();
-    translate_static_decl(declarator, symbol);
     return astree_adopt(declaration, 1, declarator);
   }
 }
 
-ASTree *translate_local_init(ASTree *declaration, ASTree *assignment,
-                             ASTree *declarator, ASTree *initializer) {
-  assert(instr_empty(assignment->instructions));
-  assert(!instr_empty(initializer->instructions));
-  PFDBG0('g', "Translating local initialization");
-  Symbol *symbol = NULL;
-  int in_current_scope = state_get_symbol(state, declarator->lexinfo, &symbol);
-#ifdef NDEBUG
-  (void)in_current_scope;
-#endif
-  assert(in_current_scope && symbol);
-  assert(symbol->linkage == LINK_NONE);
-  assert(symbol->info == SYM_DEFINED);
+ASTree *translate_init_list(ASTree *decl_list, ASTree *declarator,
+                            ASTree *equal_sign, ASTree *init_list) {
+  Symbol *symbol = get_init_symbol();
+  const InitVal *init_vals = get_init_vals(), *init_val;
+  size_t init_count = get_init_count();
 
   if (symbol->storage == STORE_STAT) {
-    assert(!instr_empty(declarator->instructions));
-    /* append directives directly to root node */
-    (void)instr_append(parser_root->instructions, 2, declarator->instructions,
-                       initializer->instructions);
-    return astree_adopt(declaration, 1,
-                        astree_adopt(assignment, 2, declarator, initializer));
-  } else if (initializer->tok_kind != TOK_INIT_LIST &&
-             initializer->tok_kind != TOK_STRINGCON &&
-             initializer->cexpr_kind == CEXPR_FALSE) {
-    assert(instr_empty(declarator->instructions));
-    assert(symbol->instructions == NULL);
+    declare_static(declarator, symbol);
+    for (init_val = init_vals; init_val < init_vals + init_count; ++init_val)
+      emit_init_val_static(init_val, init_list->instructions);
+  } else {
+    ptrdiff_t offset = symbol->disp;
+    for (init_val = init_vals; init_val < init_vals + init_count; ++init_val)
+      emit_init_val_auto(init_val, init_list->instructions, &offset);
+  }
+
+  (void)instr_append(decl_list->instructions, 2, declarator->instructions,
+                     init_list->instructions);
+  return astree_adopt(decl_list, 1,
+                      astree_adopt(equal_sign, 2, declarator, init_list));
+}
+
+static void init_scalar_static(const Type *type, ASTree *initializer) {
+  assert(instr_empty(initializer->instructions));
+  Opcode directive;
+  switch (type_get_width(type)) {
+    case X64_SIZEOF_LONG:
+      directive = OP_QUAD;
+      break;
+    case X64_SIZEOF_INT:
+      directive = OP_LONG;
+      break;
+    case X64_SIZEOF_SHRT:
+      directive = OP_VALUE;
+      break;
+    case X64_SIZEOF_CHAR:
+      directive = OP_BYTE;
+      break;
+    default:
+      abort();
+  }
+
+  Instruction *instr = instr_init(directive);
+  if (initializer->constant.label != NULL) {
+    set_op_pic(&instr->dest, initializer->constant.integral.signed_value,
+               initializer->constant.label);
+  } else if (type_is_unsigned(type)) {
+    set_op_imm(&instr->dest, initializer->constant.integral.unsigned_value, 1);
+  } else {
+    set_op_imm(&instr->dest, initializer->constant.integral.signed_value, 0);
+  }
+
+  (void)instr_append(initializer->instructions, 1, instr);
+}
+
+ASTree *translate_init_expr(ASTree *decl_list, ASTree *declarator,
+                            ASTree *equal_sign, ASTree *assign_expr) {
+  assert(instr_empty(declarator->instructions));
+  assert(assign_expr->cexpr_kind != CEXPR_MAYBE);
+  Symbol *symbol = get_init_symbol();
+  assert(symbol->type == declarator->type);
+  assert(symbol->instructions == NULL);
+
+  if (symbol->storage == STORE_STAT) {
+    assert(type_is_scalar(symbol->type));
+    declare_static(declarator, symbol);
+    init_scalar_static(symbol->type, assign_expr);
+    (void)instr_append(decl_list->instructions, 2, declarator->instructions,
+                       assign_expr->instructions);
+    return astree_adopt(decl_list, 1,
+                        astree_adopt(equal_sign, 2, declarator, assign_expr));
+  } else {
+    if (assign_expr->cexpr_kind != CEXPR_FALSE)
+      (void)instr_append(assign_expr->instructions, 1, load_cexpr(assign_expr));
     Instruction *lea_instr = instr_init(OP_LEA);
     set_op_ind(&lea_instr->src, symbol->disp, RBP_VREG);
     set_op_reg(&lea_instr->dest, REG_QWORD, next_vreg());
     lea_instr->persist_flags |= PERSIST_DEST_CLEAR;
 
     (void)instr_append(declarator->instructions, 1, lea_instr);
-    (void)translate_assignment(assignment, declarator, initializer);
-    (void)instr_append(declaration->instructions, 1, assignment->instructions);
+    (void)translate_assignment(equal_sign, declarator, assign_expr);
+    (void)instr_append(decl_list->instructions, 1, equal_sign->instructions);
     /* `translate_assignment` performs adoption for subtree */
-    return astree_adopt(declaration, 1, assignment);
-  } else {
-    assert(initializer->cexpr_kind != CEXPR_MAYBE);
-    assert(instr_empty(declarator->instructions));
-    assert(symbol->instructions == NULL);
-
-    (void)instr_append(assignment->instructions, 1, initializer->instructions);
-    (void)instr_append(declaration->instructions, 1, assignment->instructions);
-    return astree_adopt(declaration, 1,
-                        astree_adopt(assignment, 2, declarator, initializer));
+    return astree_adopt(decl_list, 1, equal_sign);
   }
 }
 
+ASTree *translate_init_literal(ASTree *decl_list, ASTree *declarator,
+                               ASTree *equal_sign, ASTree *literal) {
+  assert(instr_empty(declarator->instructions));
+  assert(literal->tok_kind == TOK_STRINGCON);
+  Symbol *symbol = get_init_symbol();
+  assert(symbol->type == declarator->type);
+  assert(type_is_char_array(symbol->type));
+  size_t dest_width = type_get_width(symbol->type);
+  size_t literal_size = SIZEOF_LITERAL(literal->lexinfo);
+
+  if (symbol->storage == STORE_STAT) {
+    declare_static(declarator, symbol);
+    (void)instr_append(decl_list->instructions, 1, declarator->instructions);
+    if (dest_width < literal_size) {
+      char *trunc_literal = malloc(dest_width + 1);
+      strncpy(trunc_literal, literal->lexinfo, dest_width);
+      trunc_literal[dest_width] = '\0';
+      Instruction *ascii_instr = instr_init(OP_ASCII);
+      set_op_dir(&ascii_instr->dest, string_set_intern(trunc_literal));
+      (void)instr_append(decl_list->instructions, 1, ascii_instr);
+      free(trunc_literal);
+    } else if (dest_width == literal_size) {
+      Instruction *asciz_instr = instr_init(OP_ASCIZ);
+      set_op_dir(&asciz_instr->dest, literal->lexinfo);
+      (void)instr_append(decl_list->instructions, 1, asciz_instr);
+    } else {
+      Instruction *asciz_instr = instr_init(OP_ASCIZ);
+      set_op_dir(&asciz_instr->dest, literal->lexinfo);
+      Instruction *zero_instr = instr_init(OP_ZERO);
+      set_op_imm(&zero_instr->dest, dest_width - literal_size, IMM_UNSIGNED);
+      (void)instr_append(decl_list->instructions, 2, asciz_instr, zero_instr);
+    }
+  } else {
+    Instruction *lea_instr = instr_init(OP_LEA);
+    set_op_reg(&lea_instr->dest, REG_QWORD, next_vreg());
+    set_op_pic(&lea_instr->src, NO_DISP, literal->constant.label);
+    /* need to clear persistence because `bulk_mtom` always sets it */
+    lea_instr->persist_flags |= PERSIST_DEST_CLEAR;
+    (void)instr_append(decl_list->instructions, 1, lea_instr);
+    if (dest_width <= literal_size) {
+      bulk_mtom(RBP_VREG, symbol->disp, lea_instr->dest.reg.num, dest_width,
+                X64_ALIGNOF_CHAR, decl_list->instructions);
+    } else {
+      bulk_mtom(RBP_VREG, symbol->disp, lea_instr->dest.reg.num, literal_size,
+                X64_ALIGNOF_CHAR, decl_list->instructions);
+      bulk_mzero(RBP_VREG, symbol->disp + literal_size,
+                 dest_width - literal_size, X64_ALIGNOF_CHAR,
+                 decl_list->instructions);
+    }
+  }
+
+  return astree_adopt(decl_list, 1,
+                      astree_adopt(equal_sign, 2, declarator, literal));
+}
+
+/* TODO(Robert): combine with `translate_global_decl` */
 ASTree *translate_local_decl(ASTree *declaration, ASTree *declarator) {
   PFDBG0('g', "Translating local declaration");
   assert(instr_empty(declarator->instructions));
@@ -2833,7 +3004,7 @@ ASTree *translate_local_decl(ASTree *declaration, ASTree *declarator) {
     return astree_adopt(declaration, 1, declarator);
   } else if (symbol->storage == STORE_STAT) {
     symbol->static_id = next_static_id();
-    translate_static_decl(declarator, symbol);
+    declare_static(declarator, symbol);
     Instruction *zero_instr = instr_init(OP_ZERO);
     set_op_sym(&zero_instr->dest, symbol);
     /* append directives directly to root node */
@@ -2858,39 +3029,7 @@ ASTree *translate_stmt_expr(ASTree *stmt_expr) {
   return stmt_expr;
 }
 
-ASTree *translate_global_init(ASTree *declaration, ASTree *assignment,
-                              ASTree *declarator, ASTree *initializer) {
-  PFDBG0('g', "Translating global initialization");
-  assert(!instr_empty(initializer->instructions));
-  Symbol *symbol = NULL;
-  (void)state_get_symbol(state, declarator->lexinfo, &symbol);
-
-  assert(symbol->linkage == LINK_EXT || symbol->linkage == LINK_INT);
-  assert(symbol->storage == STORE_STAT);
-  assert(symbol->instructions != NULL);
-
-  if (instr_prev(symbol->instructions)->opcode == OP_ZERO) {
-    /* previous declaration; rewrite it */
-    instr_prev(symbol->instructions)->opcode = OP_ERASED;
-    Instruction *section_instr = instr_next(symbol->instructions);
-    if (section_instr->opcode == OP_GLOBL)
-      section_instr = instr_next(section_instr);
-    if (section_instr->opcode == OP_BSS)
-      section_instr->opcode = OP_DATA;
-    else
-      assert(section_instr->opcode == OP_SECTION);
-    (void)instr_append(symbol->instructions, 1, initializer->instructions);
-  } else {
-    assert(!instr_empty(declarator->instructions));
-    (void)instr_append(assignment->instructions, 2, declarator->instructions,
-                       initializer->instructions);
-    (void)instr_append(declaration->instructions, 1, assignment->instructions);
-  }
-
-  return astree_adopt(declaration, 1,
-                      astree_adopt(assignment, 2, declarator, initializer));
-}
-
+/* TODO(Robert): combine with `translate_local_decl` */
 ASTree *translate_global_decl(ASTree *declaration, ASTree *declarator) {
   PFDBG0('g', "Translating global declaration");
   assert(declarator->tok_kind == TOK_IDENT);
@@ -2906,7 +3045,7 @@ ASTree *translate_global_decl(ASTree *declaration, ASTree *declarator) {
 
   if (symbol->storage == STORE_STAT && !type_is_function(declarator->type) &&
       symbol->info != SYM_DEFINED) {
-    translate_static_decl(declarator, symbol);
+    declare_static(declarator, symbol);
     if (instr_prev(symbol->instructions)->opcode != OP_ZERO) {
       Instruction *zero_instr = instr_init(OP_ZERO);
       set_op_sym(&zero_instr->dest, symbol);

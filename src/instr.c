@@ -7,7 +7,7 @@
 #include <string.h>
 #include <symtable.h>
 
-#define MAX_OPCODE_LENGTH 8
+#define MAX_OPCODE_LENGTH 9
 #define MAX_OPERAND_LENGTH 64
 #define MAX_LABEL_LENGTH 64
 #define MAX_INSTR_LENGTH 1024
@@ -431,7 +431,7 @@ static int dir_to_str(Instruction *instr, char *str) {
                        instr->dest.imm.val);
       else
         return sprintf(str, ".%s %lu", OPCODES[instr->opcode],
-                       type_get_alignment(instr->dest.sym.symbol->type));
+                       type_get_width(instr->dest.sym.symbol->type));
     case OP_ALIGN:
       assert(instr->dest.all.mode == MODE_SYMBOL);
       return sprintf(str, ".%s %lu", OPCODES[instr->opcode],

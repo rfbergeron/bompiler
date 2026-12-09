@@ -251,10 +251,15 @@ int state_get_member(CompilerState *state, const char *ident, Symbol **out) {
  */
 void state_insert_member(CompilerState *state, const char *ident,
                          Symbol *member) {
-  scope_insert_member(ARR_PEEK(state->scopes), ident, member);
   size_t member_alignment = type_get_alignment(member->type);
   size_t member_width = type_get_width(member->type);
   size_t member_bits = type_get_bits(member->type);
+
+  /* don't insert abstract declarators; they aren't accesible and they mess with
+   * functions that want to iterate over the members of a struct
+   */
+  if (!IS_TYPE_NAME(ident))
+    scope_insert_member(ARR_PEEK(state->scopes), ident, member);
 
   Tag *tag = ARR_PEEK(state->record_stack);
   assert(tag->record.kind != TAG_ENUM);
@@ -281,7 +286,6 @@ void state_insert_member(CompilerState *state, const char *ident,
     /* padding; only need one modulus; overflow and modular arithmetic */
     tag->record.width +=
         (member_alignment - tag->record.width) % member_alignment;
-    member->disp = tag->record.width;
     tag->record.unused_bits = 0;
   } else if (unit_offset + member_bits > X64_CHAR_BIT * member_alignment) {
     /* bit field must go in next allocation unit */
@@ -304,6 +308,9 @@ void state_insert_member(CompilerState *state, const char *ident,
     tag->record.unused_bits =
         (X64_CHAR_BIT - (unit_offset + member_bits)) % X64_CHAR_BIT;
   }
+
+  /* get rid of the symbol if it has no name/is inaccessible */
+  if (IS_TYPE_NAME(ident)) symbol_destroy(member);
 }
 
 int state_get_tag(CompilerState *state, const char *ident, Tag **out) {

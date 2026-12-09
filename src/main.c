@@ -19,6 +19,7 @@
 #include "state.h"
 #include "strset.h"
 #include "symtable.h"
+#include "tchk_decl.h"
 
 #define LINESIZE 1024
 const char *SRC_EXT = ".c";
@@ -269,6 +270,7 @@ int main(int argc, char **argv) {
   astree_init_globals();
   asmgen_init_globals();
   parser_init_globals(srcname);
+  tchk_decl_setup();
 
   int syntax_error = yyparse();
   if (syntax_error) goto cleanup;
@@ -315,6 +317,8 @@ cleanup:
   string_set_free_globals();
   PFDBG0('m', "lexing/parsing helper cleanup");
   lexer_free_globals();
+  PFDBG0('m', "declaration/initialization helper cleanup");
+  tchk_decl_cleanup();
 
   if (semantic_error || syntax_error)
     return EXIT_FAILURE;

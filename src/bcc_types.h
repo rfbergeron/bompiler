@@ -19,6 +19,7 @@
 #define X64_ALIGNOF_LDBL ((size_t)16UL)
 
 #define X64_CHAR_BIT ((size_t)8UL)
+#define X64_CHAR_MAX ((unsigned char)255)
 
 typedef union type Type;
 union tag;

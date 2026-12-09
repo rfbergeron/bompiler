@@ -32,8 +32,8 @@ typedef enum symbol_info {
 } SymbolInfo;
 
 typedef struct symbol {
-  const Location *loc;
   Type *type;
+  const Location *loc;
   Instruction *instructions;
   StorageClass storage;
   Linkage linkage;

@@ -680,7 +680,9 @@ Symbol *type_get_member_name(const Type *type, const char *name) {
 
 Symbol *type_get_member_index(const Type *type, size_t index) {
   assert(type_is_record(type));
-  Symbol *member;
+  /* must initialize else undefined behavior */
+  /* TODO(Robert): all of the scope functions should do this automatically */
+  Symbol *member = NULL;
   scope_member_at(type->decl_specs.extra.tag->record.members, index, NULL,
                   &member);
   return member;
@@ -1410,6 +1412,10 @@ void type_implicit_int(Type *type) {
   type->decl_specs.extra.arth = ARTH_IMPLICIT_INT;
 }
 
+/* TODO(Robert): consider changing to `type_valid` and return 1 if type is valid
+ * and zero otherwise. or, create specific error codes for different malformed
+ * types
+ */
 int type_validate(const Type *type) {
   /* allow declarations of type `void`, but only for typedefs */
   if (type_is_void(type) && !(type->decl_specs.flags & TYPE_STORE_TYPEDEF))

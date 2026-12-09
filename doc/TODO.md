@@ -18,6 +18,13 @@ ways:
   structs and unions should complete themselves.
 - restrict function and array direct declarators
 
+## Check Constant Expressions
+
+Pointer-to-integer conversions are not compiler time constants, at least not
+when converting to an integer type narrower than a pointer. Make sure the
+compiler catches this. As-is it would still generate code, but I doubt any
+assembler would accept it.
+
 ## Reimplement Abstract Syntax Tree
 
 The abstract syntax tree should be a union. It should also have its internal

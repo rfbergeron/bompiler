@@ -5,18 +5,14 @@
 
 #include "asmgen.h"
 #include "astree.h"
+#include "conversions.h"
 #include "debug.h"
 #include "lyutils.h"
 #include "state.h"
 #include "symtable.h"
 #include "tchk_decl.h"
 #include "tchk_expr.h"
-#include "tchk_init.h"
 #include "tchk_stmt.h"
-/* TODO(Robert): redo `init.c` (again) to allow it to insert semantic nodes;
- * either that or live with the fact that initializers work a little funny
- */
-#include "conversions.h"
 
 #define ERRCHK \
   if (semantic_error || lexical_error) YYABORT

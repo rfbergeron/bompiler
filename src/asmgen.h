@@ -7,9 +7,6 @@
 
 const char *mk_static_label(const char *name, size_t unique_id);
 const char *asmgen_literal_label(const char *literal);
-void bulk_mzero(size_t dest_memreg, ptrdiff_t dest_disp, size_t skip_bytes,
-                const Type *type, Instruction *where);
-void static_zero_pad(size_t count, Instruction *where);
 ASTree *translate_cexpr_conv(ASTree *cexpr_conv, ASTree *expr);
 ASTree *translate_scal_conv(ASTree *conv, ASTree *expr);
 ASTree *translate_ptr_conv(ASTree *conv, ASTree *expr);
@@ -62,13 +59,15 @@ ASTree *translate_label(ASTree *label, ASTree *ident, ASTree *stmt);
 ASTree *translate_case(ASTree *case_, ASTree *expr, ASTree *stmt);
 ASTree *translate_default(ASTree *default_, ASTree *stmt);
 ASTree *translate_prepare_init(ASTree *declaration, ASTree *declarator);
-ASTree *translate_local_init(ASTree *declaration, ASTree *assignment,
-                             ASTree *declarator, ASTree *initializer);
+ASTree *translate_init_list(ASTree *decl_list, ASTree *declarator,
+                            ASTree *equal_sign, ASTree *init_list);
+ASTree *translate_init_expr(ASTree *decl_list, ASTree *declarator,
+                            ASTree *equal_sign, ASTree *init_list);
+ASTree *translate_init_literal(ASTree *decl_list, ASTree *declarator,
+                               ASTree *equal_sign, ASTree *literal);
 ASTree *translate_local_decl(ASTree *declaration, ASTree *declarator);
 ASTree *translate_block_content(ASTree *block, ASTree *content);
 ASTree *translate_stmt_expr(ASTree *stmt_expr);
-ASTree *translate_global_init(ASTree *declaration, ASTree *assignment,
-                              ASTree *declarator, ASTree *initializer);
 ASTree *translate_global_decl(ASTree *declaration, ASTree *declarator);
 ASTree *end_translate_declaration(ASTree *declaration);
 ASTree *begin_translate_fn(ASTree *declaration, ASTree *declarator,
@@ -76,12 +75,6 @@ ASTree *begin_translate_fn(ASTree *declaration, ASTree *declarator,
 ASTree *end_translate_fn(ASTree *declaration);
 ASTree *translate_topdecl(ASTree *unit, ASTree *topdecl);
 ASTree *translate_unit(ASTree *unit);
-void translate_static_scalar_init(const Type *type, ASTree *initializer);
-void translate_auto_scalar_init(const Type *type, ptrdiff_t disp,
-                                ASTree *initializer);
-void translate_static_literal_init(const Type *type, ASTree *literal);
-void translate_auto_literal_init(const Type *type, ptrdiff_t disp,
-                                 ASTree *literal);
 int generator_print_il(FILE *out);
 int generator_debug_il(FILE *out);
 void asmgen_init_globals(void);
